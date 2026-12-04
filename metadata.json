@@ -1,0 +1,6 @@
+{
+  "name": "مياه السحاب – MIYAH AL SAHAB",
+  "description": "نظام متكامل لإدارة مصنع توزيع المياه للمنازل في حصون آل جلال، مديرية الوادي، محافظة مأرب – اليمن، مع لوحة تحكم ويب وتطبيقات الزبون والسائق والمدير وتتبع GPS والعمل دون إنترنت.",
+  "requestFramePermissions": ["geolocation"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
