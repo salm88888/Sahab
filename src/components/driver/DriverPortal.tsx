@@ -31,6 +31,7 @@ import {
   TRIP_STATUS_META,
 } from '../../lib/constants.ts';
 import { registerDriverBackgroundSync } from '../../lib/driverBackground.ts';
+import { runDriverFifoSync } from '../../lib/driverFifoSync.ts';
 import { driverGpsEngine, GeofenceEvent, GpsEngineState } from '../../lib/driverGpsEngine.ts';
 import {
   CUSTOMER_TANK_GEOFENCE_METERS,
@@ -40,6 +41,7 @@ import {
 import {
   cacheDriverDirectory,
   cacheDriverTrips,
+  deleteConfirmedSyncedItems,
   enqueueDelivery,
   enqueueDriverCustomer,
   enqueueDriverOrder,
@@ -47,7 +49,6 @@ import {
   getCachedDriverDirectory,
   getCachedDriverTrips,
   getPendingOfflineData,
-  markSyncedItems,
 } from '../../lib/offlineDb.ts';
 import { useOnlineStatus } from '../../lib/pwa.ts';
 import { MapPinItem, MiyahMap, MiyahMapLegend } from '../maps/MiyahMap.tsx';
@@ -247,58 +248,36 @@ export const DriverPortal: React.FC<{
 
   const syncOfflineQueue = useCallback(async () => {
     if (!navigator.onLine || syncingRef.current) return;
-    const pending = await getPendingOfflineData();
-    const totalPending =
-      pending.gpsLogs.length +
-      pending.deliveries.length +
-      pending.customers.length +
-      pending.orders.length;
-    if (totalPending === 0) return;
 
     syncingRef.current = true;
     setSyncing(true);
     try {
-      const res = await apiRequest<{
-        syncedGpsIds: string[];
-        syncedDeliveryIds: string[];
-        syncedCustomerIds?: string[];
-        syncedOrderIds?: string[];
-        autoClosedTripIds?: number[];
-        autoDeliveredOrderIds?: number[];
-        errors: Array<{ clientEventId: string; error: string }>;
-      }>('/driver/sync', {
-        method: 'POST',
-        body: {
-          gpsLogs: pending.gpsLogs,
-          deliveries: pending.deliveries,
-          customers: pending.customers,
-          orders: pending.orders,
-        },
-      });
+      const res = await runDriverFifoSync();
+      if (res.skippedBecauseLocked || !res.hadPendingData) {
+        return;
+      }
 
-      const custIds = res.syncedCustomerIds || [];
-      const ordIds = res.syncedOrderIds || [];
-      const autoClosed = res.autoClosedTripIds || [];
-      const autoDelivered = res.autoDeliveredOrderIds || [];
-
-      await markSyncedItems(res.syncedGpsIds, res.syncedDeliveryIds, custIds, ordIds);
       await refreshPendingCounts();
 
       const currentTrackingTripId = driverGpsEngine.getState().activeTripId;
-      if (currentTrackingTripId && autoClosed.includes(currentTrackingTripId)) {
+      if (currentTrackingTripId && res.autoClosedTripIds.includes(currentTrackingTripId)) {
         await driverGpsEngine.stopTracking();
       }
 
       const parts: string[] = [];
       if (res.syncedGpsIds.length > 0) parts.push(`${res.syncedGpsIds.length} نقطة GPS`);
       if (res.syncedDeliveryIds.length > 0) parts.push(`${res.syncedDeliveryIds.length} تسليم`);
-      if (custIds.length > 0) parts.push(`${custIds.length} عميل`);
-      if (ordIds.length > 0) parts.push(`${ordIds.length} طلب`);
-      if (autoDelivered.length > 0) parts.push(`تسليم تلقائي لـ ${autoDelivered.length} طلب`);
-      if (autoClosed.length > 0) parts.push(`إغلاق تلقائي للرحلة عند العودة للمصنع`);
+      if (res.syncedCustomerIds.length > 0) parts.push(`${res.syncedCustomerIds.length} عميل`);
+      if (res.syncedOrderIds.length > 0) parts.push(`${res.syncedOrderIds.length} طلب`);
+      if (res.autoDeliveredOrderIds.length > 0) {
+        parts.push(`تسليم تلقائي لـ ${res.autoDeliveredOrderIds.length} طلب`);
+      }
+      if (res.autoClosedTripIds.length > 0) {
+        parts.push(`إغلاق تلقائي للرحلة عند العودة للمصنع`);
+      }
 
       if (parts.length > 0) {
-        const msg = `تمت المزامنة تلقائياً: ${parts.join(' · ')}`;
+        const msg = `تمت المزامنة بترتيب FIFO: ${parts.join(' · ')}`;
         setStatusMsg(msg);
         pushToast({
           title: 'تمت مزامنة بيانات الرحلة',
@@ -307,7 +286,13 @@ export const DriverPortal: React.FC<{
         });
         await Promise.all([loadTrips(), loadDirectory()]);
       }
-      if (res.errors.length > 0) {
+
+      if (res.failedMidDrain) {
+        await registerDriverBackgroundSync();
+        if (res.lastError) {
+          setError(res.lastError);
+        }
+      } else if (res.errors.length > 0) {
         setError(res.errors[0].error);
       }
     } catch (err) {
@@ -319,7 +304,7 @@ export const DriverPortal: React.FC<{
       syncingRef.current = false;
       setSyncing(false);
     }
-  }, [loadDirectory, loadTrips, refreshPendingCounts]);
+  }, [loadDirectory, loadTrips, pushToast, refreshPendingCounts]);
 
   useEffect(() => {
     loadTrips();
@@ -490,7 +475,7 @@ export const DriverPortal: React.FC<{
       const startLng = fix?.lng ?? gpsState.lastFix?.lng ?? factoryCoords.lng;
       const clientEventId = `start-${trip.id}-${Date.now()}`;
 
-      await enqueueGpsPoint({
+      const savedStartPoint = await enqueueGpsPoint({
         clientEventId,
         tripId: trip.id,
         latitude: startLat,
@@ -498,8 +483,9 @@ export const DriverPortal: React.FC<{
         speedKmh: 0,
         accuracyMeters: fix?.accuracy ?? null,
         eventType: 'trip_start',
+        stopDurationSeconds: null,
         deviceRecordedAt: recordedAt,
-        synced: navigator.onLine ? 1 : 0,
+        synced: 0,
       });
 
       if (navigator.onLine) {
@@ -511,8 +497,11 @@ export const DriverPortal: React.FC<{
             accuracyMeters: fix?.accuracy ?? null,
             deviceRecordedAt: recordedAt,
             clientEventId,
+            sequenceNumber: savedStartPoint.sequenceNumber,
           },
         });
+        await deleteConfirmedSyncedItems([savedStartPoint.clientEventId]);
+        await refreshPendingCounts();
         const startMsg = autoInfo?.isAuto
           ? `تم رصد تحرك الوايت من موقع المصنع — بدأ تسجيل مسار الرحلة #${trip.tripNumber} تلقائياً.`
           : `بدأت الرحلة #${trip.tripNumber} — يستمر تسجيل المسار الفعلي الآن في الخلفية وحتى عند انقطاع الإنترنت.`;
@@ -570,6 +559,20 @@ export const DriverPortal: React.FC<{
         ? `auto-return-${trip.id}`
         : `end-${trip.id}-${Date.now()}`;
 
+      // Persist trip_end into local durable queue first with monotonic sequenceNumber
+      const savedEndPoint = await enqueueGpsPoint({
+        clientEventId,
+        tripId: trip.id,
+        latitude: endLat,
+        longitude: endLng,
+        speedKmh: 0,
+        accuracyMeters: fix?.accuracy ?? null,
+        eventType: 'trip_end',
+        stopDurationSeconds: null,
+        deviceRecordedAt: endTime,
+        synced: 0,
+      });
+
       if (navigator.onLine) {
         await syncOfflineQueue();
         await apiRequest(`/driver/trips/${trip.id}/complete`, {
@@ -580,8 +583,11 @@ export const DriverPortal: React.FC<{
             accuracyMeters: fix?.accuracy ?? null,
             deviceRecordedAt: endTime,
             clientEventId,
+            sequenceNumber: savedEndPoint.sequenceNumber,
           },
         });
+        await deleteConfirmedSyncedItems([savedEndPoint.clientEventId]);
+        await refreshPendingCounts();
         await driverGpsEngine.stopTracking();
         const endMsg = autoInfo?.isAuto
           ? `عاد الوايت إلى محيط المصنع (${autoInfo.distanceFromFactoryMeters ?? 0} م) — تم إغلاق الرحلة #${trip.tripNumber} وتسجيل العودة تلقائياً.`
@@ -596,18 +602,7 @@ export const DriverPortal: React.FC<{
         });
         await loadTrips();
       } else {
-        // Offline trip completion: queue trip_end event & stop GPS cleanly, syncs automatically on reconnect
-        await enqueueGpsPoint({
-          clientEventId,
-          tripId: trip.id,
-          latitude: endLat,
-          longitude: endLng,
-          speedKmh: 0,
-          accuracyMeters: fix?.accuracy ?? null,
-          eventType: 'trip_end',
-          deviceRecordedAt: endTime,
-          synced: 0,
-        });
+        // Offline trip completion: trip_end is already persisted in gps_queue; stop GPS cleanly
         await driverGpsEngine.stopTracking();
         const updatedTrips = tripsRef.current.map((t) =>
           t.id === trip.id ? { ...t, status: 'completed', endedAt: endTime } : t

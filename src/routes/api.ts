@@ -2275,11 +2275,12 @@ apiRouter.get('/trips', async (req: AuthRequest, res) => {
             longitude: gpsLogs.longitude,
             eventType: gpsLogs.eventType,
             accuracyMeters: gpsLogs.accuracyMeters,
+            sequenceNumber: gpsLogs.sequenceNumber,
             deviceRecordedAt: gpsLogs.deviceRecordedAt,
           })
           .from(gpsLogs)
           .where(inArray(gpsLogs.tripId, tripIds))
-          .orderBy(asc(gpsLogs.deviceRecordedAt)),
+          .orderBy(sql`${gpsLogs.sequenceNumber} ASC NULLS LAST`, asc(gpsLogs.deviceRecordedAt)),
       ]);
     }
 
@@ -2607,6 +2608,13 @@ apiRouter.post(
             .where(inArray(orders.id, oIds));
         }
 
+        const startSeq =
+          req.body.sequenceNumber !== undefined &&
+          req.body.sequenceNumber !== null &&
+          Number.isInteger(Number(req.body.sequenceNumber))
+            ? Number(req.body.sequenceNumber)
+            : null;
+
         await tx
           .insert(gpsLogs)
           .values({
@@ -2618,6 +2626,7 @@ apiRouter.post(
             speedKmh: 0,
             accuracyMeters: req.body.accuracyMeters ? Number(req.body.accuracyMeters) : null,
             eventType: 'trip_start',
+            sequenceNumber: startSeq,
             deviceRecordedAt: startTime,
             serverReceivedAt: new Date(),
           })
@@ -2682,6 +2691,13 @@ apiRouter.post(
           .where(eq(tankers.id, trip.tankerId));
 
         if (lat !== null && lng !== null) {
+          const endSeq =
+            req.body.sequenceNumber !== undefined &&
+            req.body.sequenceNumber !== null &&
+            Number.isInteger(Number(req.body.sequenceNumber))
+              ? Number(req.body.sequenceNumber)
+              : null;
+
           await tx
             .insert(gpsLogs)
             .values({
@@ -2693,6 +2709,7 @@ apiRouter.post(
               speedKmh: 0,
               accuracyMeters: req.body.accuracyMeters ? Number(req.body.accuracyMeters) : null,
               eventType: 'trip_end',
+              sequenceNumber: endSeq,
               deviceRecordedAt: endTime,
               serverReceivedAt: new Date(),
             })
@@ -2822,17 +2839,85 @@ apiRouter.post(
   }
 );
 
-// OFFLINE-FIRST IDEMPOTENT SYNC (GPS Logs + Deliveries + Offline Customers & Orders)
-// Preserves original deviceRecordedAt untouched and stores serverReceivedAt separately!
+// Per-trip in-process async mutex so concurrent /driver/sync calls for the same trip serialize safely
+const driverTripSyncMutex = new Map<number, Promise<void>>();
+
+async function withDriverTripLocks<T>(tripIds: number[], task: () => Promise<T>): Promise<T> {
+  const uniqueSortedIds = Array.from(
+    new Set(tripIds.filter((id) => Number.isInteger(id) && id > 0))
+  ).sort((a, b) => a - b);
+
+  if (uniqueSortedIds.length === 0) {
+    return task();
+  }
+
+  const releases: Array<() => void> = [];
+  for (const tripId of uniqueSortedIds) {
+    const prev = driverTripSyncMutex.get(tripId) || Promise.resolve();
+    let releaseCurrent!: () => void;
+    const current = new Promise<void>((resolve) => {
+      releaseCurrent = resolve;
+    });
+    const chained = prev.then(() => current);
+    driverTripSyncMutex.set(tripId, chained);
+    await prev;
+    releases.push(() => {
+      releaseCurrent();
+      if (driverTripSyncMutex.get(tripId) === chained) {
+        driverTripSyncMutex.delete(tripId);
+      }
+    });
+  }
+
+  try {
+    return await task();
+  } finally {
+    for (const release of releases) {
+      release();
+    }
+  }
+}
+
+function parseOptionalSequenceNumber(value: unknown): number | null {
+  if (value === undefined || value === null || value === '') return null;
+  const num = Number(value);
+  if (!Number.isFinite(num) || !Number.isInteger(num)) return null;
+  return num;
+}
+
+function compareIncomingGpsFifo(a: Record<string, unknown>, b: Record<string, unknown>): number {
+  const seqA = parseOptionalSequenceNumber(a.sequenceNumber);
+  const seqB = parseOptionalSequenceNumber(b.sequenceNumber);
+  const safeSeqA = seqA !== null ? seqA : Number.MAX_SAFE_INTEGER;
+  const safeSeqB = seqB !== null ? seqB : Number.MAX_SAFE_INTEGER;
+  if (safeSeqA !== safeSeqB) return safeSeqA - safeSeqB;
+
+  const tA = a.deviceRecordedAt ? new Date(String(a.deviceRecordedAt)).getTime() : 0;
+  const tB = b.deviceRecordedAt ? new Date(String(b.deviceRecordedAt)).getTime() : 0;
+  const safeTA = Number.isFinite(tA) ? tA : 0;
+  const safeTB = Number.isFinite(tB) ? tB : 0;
+  if (safeTA !== safeTB) return safeTA - safeTB;
+
+  return String(a.clientEventId || '').localeCompare(String(b.clientEventId || ''));
+}
+
+// OFFLINE-FIRST IDEMPOTENT FIFO SYNC (GPS Logs + Deliveries + Offline Customers & Orders)
+// Accepts Authorization: Bearer <driver-token> (for Android background service) as well as session cookie.
+// Preserves original deviceRecordedAt (including old offline timestamps) and orders strictly by sequenceNumber ASC, deviceRecordedAt ASC!
 apiRouter.post(
   '/driver/sync',
   requireRole('driver', 'admin'),
   async (req: AuthRequest, res) => {
     try {
-      const gpsItems = Array.isArray(req.body.gpsLogs) ? req.body.gpsLogs : [];
+      const rawGpsItems: Array<Record<string, unknown>> = Array.isArray(req.body.gpsLogs)
+        ? req.body.gpsLogs
+        : [];
       const deliveryItems = Array.isArray(req.body.deliveries) ? req.body.deliveries : [];
       const customerItems = Array.isArray(req.body.customers) ? req.body.customers : [];
       const orderItems = Array.isArray(req.body.orders) ? req.body.orders : [];
+
+      // Always sort incoming GPS points strictly by sequenceNumber ASC, then deviceRecordedAt ASC
+      const gpsItems = [...rawGpsItems].sort(compareIncomingGpsFifo);
 
       let driverIdScope: number | null = null;
       if (req.profile!.role === 'driver') {
@@ -2847,11 +2932,18 @@ apiRouter.post(
         driverIdScope = drv.id;
       }
 
+      const lockTripIds: number[] = [
+        ...gpsItems.map((g) => Number(g.tripId)),
+        ...deliveryItems.map((d: Record<string, unknown>) => Number(d.tripId)),
+      ].filter((id) => Number.isInteger(id) && id > 0);
+
+      const syncPayload = await withDriverTripLocks(lockTripIds, async () => {
       const syncedGpsIds: string[] = [];
       const syncedDeliveryIds: string[] = [];
       const syncedCustomerIds: string[] = [];
       const syncedOrderIds: string[] = [];
-      const errors: Array<{ clientEventId: string; error: string }> = [];
+      const errors: Array<{ clientEventId: string; reason?: string; error: string }> = [];
+      const gpsRejected: Array<{ clientEventId: string; reason: string; error: string }> = [];
       const offlineCustomerIdMap = new Map<string, number>();
 
       // 0a. Sync Offline-Created Customers first so offline orders can link to them
@@ -3030,31 +3122,97 @@ apiRouter.post(
         }
       }
 
-      // 1. Sync GPS Logs as-is (Immutable Source of Truth, deduplicated via clientEventId)
+      // 1. Sync GPS Logs in strict FIFO order (Immutable Source of Truth, idempotent via clientEventId)
+      // Accepts arbitrarily old deviceRecordedAt timestamps recorded during offline periods.
       for (const g of gpsItems) {
-        if (!g.clientEventId || !g.tripId || g.latitude === undefined || g.longitude === undefined) {
+        const clientEventId = g.clientEventId ? String(g.clientEventId).trim() : '';
+        if (!clientEventId) {
+          const rej = {
+            clientEventId: '',
+            reason: 'missing_client_event_id',
+            error: 'معرّف النقطة clientEventId مفقود',
+          };
+          gpsRejected.push(rej);
+          errors.push(rej);
           continue;
         }
+
+        const tripIdNum = Number(g.tripId);
+        const latNum = Number(g.latitude);
+        const lngNum = Number(g.longitude);
+        if (
+          !Number.isInteger(tripIdNum) ||
+          tripIdNum <= 0 ||
+          !Number.isFinite(latNum) ||
+          !Number.isFinite(lngNum) ||
+          latNum < -90 ||
+          latNum > 90 ||
+          lngNum < -180 ||
+          lngNum > 180
+        ) {
+          const rej = {
+            clientEventId,
+            reason: 'invalid_coordinates_or_trip_id',
+            error: 'بيانات الرحلة أو الإحداثيات (latitude/longitude) غير صالحة',
+          };
+          gpsRejected.push(rej);
+          errors.push(rej);
+          continue;
+        }
+
+        const parsedDeviceRecordedAt = g.deviceRecordedAt
+          ? new Date(String(g.deviceRecordedAt))
+          : null;
+        if (!parsedDeviceRecordedAt || Number.isNaN(parsedDeviceRecordedAt.getTime())) {
+          const rej = {
+            clientEventId,
+            reason: 'invalid_device_recorded_at',
+            error: 'طابع الوقت deviceRecordedAt غير صالح',
+          };
+          gpsRejected.push(rej);
+          errors.push(rej);
+          continue;
+        }
+
+        const seqNum = parseOptionalSequenceNumber(g.sequenceNumber);
+
         try {
           const [trip] = await db
             .select()
             .from(trips)
-            .where(eq(trips.id, Number(g.tripId)))
+            .where(eq(trips.id, tripIdNum))
             .limit(1);
-          if (!trip) continue;
-          if (driverIdScope && trip.driverId !== driverIdScope) continue;
+          if (!trip) {
+            const rej = {
+              clientEventId,
+              reason: 'trip_not_found',
+              error: `الرحلة #${tripIdNum} غير موجودة`,
+            };
+            gpsRejected.push(rej);
+            errors.push(rej);
+            continue;
+          }
+          if (driverIdScope && trip.driverId !== driverIdScope) {
+            const rej = {
+              clientEventId,
+              reason: 'unauthorized_driver_for_trip',
+              error: `غير مصرح لهذا السائق بالمزامنة على الرحلة #${tripIdNum}`,
+            };
+            gpsRejected.push(rej);
+            errors.push(rej);
+            continue;
+          }
 
           // If driver started an approved trip while offline, transition trip to in_progress cleanly
           if (g.eventType === 'trip_start' && trip.status === 'approved') {
-            const startTime = g.deviceRecordedAt ? new Date(g.deviceRecordedAt) : new Date();
             await db.transaction(async (tx) => {
               await tx
                 .update(trips)
                 .set({
                   status: 'in_progress',
-                  startedAt: startTime,
-                  startLat: Number(g.latitude),
-                  startLng: Number(g.longitude),
+                  startedAt: parsedDeviceRecordedAt,
+                  startLat: latNum,
+                  startLng: lngNum,
                   updatedAt: new Date(),
                 })
                 .where(eq(trips.id, trip.id));
@@ -3082,42 +3240,49 @@ apiRouter.post(
             });
           }
 
+          // Idempotent insert: duplicate clientEventId is ignored without error and confirmed in syncedGpsIds
           await db
             .insert(gpsLogs)
             .values({
-              clientEventId: String(g.clientEventId),
+              clientEventId,
               tripId: trip.id,
               driverId: trip.driverId,
-              latitude: Number(g.latitude),
-              longitude: Number(g.longitude),
+              latitude: latNum,
+              longitude: lngNum,
               speedKmh:
-                g.speedKmh !== undefined && g.speedKmh !== null ? Number(g.speedKmh) : null,
+                g.speedKmh !== undefined && g.speedKmh !== null && Number.isFinite(Number(g.speedKmh))
+                  ? Number(g.speedKmh)
+                  : null,
               accuracyMeters:
-                g.accuracyMeters !== undefined && g.accuracyMeters !== null
+                g.accuracyMeters !== undefined &&
+                g.accuracyMeters !== null &&
+                Number.isFinite(Number(g.accuracyMeters))
                   ? Number(g.accuracyMeters)
                   : null,
               eventType: g.eventType ? String(g.eventType) : 'track',
               stopDurationSeconds:
-                g.stopDurationSeconds !== undefined && g.stopDurationSeconds !== null
+                g.stopDurationSeconds !== undefined &&
+                g.stopDurationSeconds !== null &&
+                Number.isFinite(Number(g.stopDurationSeconds))
                   ? Math.round(Number(g.stopDurationSeconds))
                   : null,
-              // Device original timestamp preserved verbatim!
-              deviceRecordedAt: new Date(g.deviceRecordedAt),
+              sequenceNumber: seqNum,
+              // Device original timestamp preserved verbatim (never rejected for being old!)
+              deviceRecordedAt: parsedDeviceRecordedAt,
               serverReceivedAt: new Date(),
             })
             .onConflictDoNothing({ target: gpsLogs.clientEventId });
 
           // If driver ended an in_progress trip while offline, complete it cleanly on sync
           if (g.eventType === 'trip_end' && trip.status === 'in_progress') {
-            const endTime = g.deviceRecordedAt ? new Date(g.deviceRecordedAt) : new Date();
             await db.transaction(async (tx) => {
               await tx
                 .update(trips)
                 .set({
                   status: 'completed',
-                  endedAt: endTime,
-                  endLat: Number(g.latitude),
-                  endLng: Number(g.longitude),
+                  endedAt: parsedDeviceRecordedAt,
+                  endLat: latNum,
+                  endLng: lngNum,
                   updatedAt: new Date(),
                 })
                 .where(eq(trips.id, trip.id));
@@ -3129,12 +3294,15 @@ apiRouter.post(
             });
           }
 
-          syncedGpsIds.push(String(g.clientEventId));
+          syncedGpsIds.push(clientEventId);
         } catch (err) {
-          errors.push({
-            clientEventId: String(g.clientEventId),
+          const rej = {
+            clientEventId,
+            reason: 'db_insert_failed',
             error: err instanceof Error ? err.message : 'GPS sync failed',
-          });
+          };
+          gpsRejected.push(rej);
+          errors.push(rej);
         }
       }
 
@@ -3336,7 +3504,7 @@ apiRouter.post(
             .select()
             .from(gpsLogs)
             .where(eq(gpsLogs.tripId, tId))
-            .orderBy(asc(gpsLogs.deviceRecordedAt));
+            .orderBy(sql`${gpsLogs.sequenceNumber} ASC NULLS LAST`, asc(gpsLogs.deviceRecordedAt));
           const actualPts = extractActualTankerPoints(allPts);
 
           // 3a. Auto-deliver any pending trip order when tanker reaches within 20m circular radius of its targeted home tank
@@ -3528,7 +3696,28 @@ apiRouter.post(
         }
       }
 
-      res.json({
+      const seqNumbers = gpsItems
+        .map((g) => parseOptionalSequenceNumber(g.sequenceNumber))
+        .filter((s): s is number => s !== null);
+      const oldestSequenceNumber = seqNumbers.length > 0 ? Math.min(...seqNumbers) : null;
+      const newestSequenceNumber = seqNumbers.length > 0 ? Math.max(...seqNumbers) : null;
+
+      const diagnostics = {
+        tripIds: touchedTripIds,
+        receivedGpsCount: gpsItems.length,
+        oldestSequenceNumber,
+        newestSequenceNumber,
+        confirmedGpsCount: syncedGpsIds.length,
+        httpStatus: 200,
+        rejected: gpsRejected,
+      };
+
+      console.info('[MIYAH-FIFO-SYNC][SERVER]', {
+        driverId: driverIdScope,
+        ...diagnostics,
+      });
+
+      return {
         syncedGpsIds,
         syncedDeliveryIds,
         syncedCustomerIds,
@@ -3536,8 +3725,12 @@ apiRouter.post(
         autoClosedTripIds,
         autoDeliveredOrderIds,
         errors,
+        diagnostics,
         serverTime: new Date().toISOString(),
+      };
       });
+
+      res.json(syncPayload);
     } catch (error) {
       handleErr(res, error, 'تعذر تنفيذ المزامنة');
     }
@@ -3580,7 +3773,7 @@ apiRouter.get('/admin/gps/live', requireRole('admin'), async (_req, res) => {
         .select()
         .from(gpsLogs)
         .where(eq(gpsLogs.tripId, row.trip.id))
-        .orderBy(asc(gpsLogs.deviceRecordedAt));
+        .orderBy(sql`${gpsLogs.sequenceNumber} ASC NULLS LAST`, asc(gpsLogs.deviceRecordedAt));
 
       const metrics = computeRouteMetrics(
         tripLogsAsc,
@@ -3803,7 +3996,7 @@ apiRouter.get('/admin/gps/trips/:tripId', requireRole('admin'), async (req, res)
         .select()
         .from(gpsLogs)
         .where(eq(gpsLogs.tripId, tripId))
-        .orderBy(asc(gpsLogs.deviceRecordedAt)),
+        .orderBy(sql`${gpsLogs.sequenceNumber} ASC NULLS LAST`, asc(gpsLogs.deviceRecordedAt)),
       db
         .select({
           orderId: orders.id,

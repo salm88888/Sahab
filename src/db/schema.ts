@@ -372,11 +372,17 @@ export const gpsLogs = pgTable(
     eventType: text('event_type').notNull().default('track'),
     // 'trip_start' | 'track' | 'stop_start' | 'stop_end' | 'delivery' | 'trip_end'
     stopDurationSeconds: integer('stop_duration_seconds'),
+    sequenceNumber: integer('sequence_number'),
     deviceRecordedAt: timestamp('device_recorded_at').notNull(),
     serverReceivedAt: timestamp('server_received_at').defaultNow().notNull(),
   },
   (table) => [
     index('idx_gps_logs_trip_time').on(table.tripId, table.deviceRecordedAt),
+    index('idx_gps_logs_trip_seq_time').on(
+      table.tripId,
+      table.sequenceNumber,
+      table.deviceRecordedAt
+    ),
     index('idx_gps_logs_driver').on(table.driverId),
   ]
 );

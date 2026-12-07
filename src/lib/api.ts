@@ -6,13 +6,23 @@ let driverSessionToken: string | null = null;
 
 export function setDriverSessionToken(token: string | null) {
   driverSessionToken = token;
+  try {
+    if (typeof navigator !== 'undefined' && 'serviceWorker' in navigator && navigator.serviceWorker.controller) {
+      navigator.serviceWorker.controller.postMessage({
+        type: 'SET_DRIVER_BEARER_TOKEN',
+        token,
+      });
+    }
+  } catch {
+    // ignore if SW not active
+  }
 }
 
 export function getDriverSessionToken(): string | null {
   return driverSessionToken;
 }
 
-async function getAuthHeaders(): Promise<Record<string, string>> {
+export async function getAuthHeaders(): Promise<Record<string, string>> {
   const headers: Record<string, string> = {
     'Content-Type': 'application/json',
     'X-Requested-With': 'XMLHttpRequest',

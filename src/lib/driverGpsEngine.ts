@@ -1043,7 +1043,7 @@ class DriverGpsEngine {
     this.lastSavedPoint = { lat, lng, timeMs: nowMs };
 
     const clientEventId = `gps-${tripId}-${nowMs}-${Math.random().toString(36).slice(2, 7)}`;
-    const newPoint: OfflineGpsPoint = {
+    const savedPoint = await enqueueGpsPoint({
       clientEventId,
       tripId,
       latitude: lat,
@@ -1054,10 +1054,8 @@ class DriverGpsEngine {
       stopDurationSeconds,
       deviceRecordedAt,
       synced: 0,
-    };
-
-    await enqueueGpsPoint(newPoint);
-    this.actualTripPoints.push(newPoint);
+    });
+    this.actualTripPoints.push(savedPoint);
 
     const metrics = computeRouteMetrics(
       this.actualTripPoints,

@@ -1,5 +1,5 @@
 const DB_NAME = 'miyah_al_sahab_driver_offline_v1';
-const DB_VERSION = 2;
+const DB_VERSION = 3;
 
 export interface OfflineGpsPoint {
   clientEventId: string;
@@ -19,8 +19,14 @@ export interface OfflineGpsPoint {
     | 'trip_end';
   stopDurationSeconds?: number | null;
   deviceRecordedAt: string; // Immutable ISO timestamp from device clock
+  sequenceNumber: number; // Monotonically increasing per-trip sequence number
   synced: number; // 0 = pending, 1 = synced
 }
+
+export type EnqueueGpsPointInput = Omit<OfflineGpsPoint, 'sequenceNumber' | 'synced'> & {
+  sequenceNumber?: number;
+  synced?: number;
+};
 
 export interface OfflineDeliveryRecord {
   clientEventId: string;
@@ -67,16 +73,74 @@ export interface OfflineDriverOrder {
   synced: number;
 }
 
+export function compareGpsPointsFifo(
+  a: Pick<OfflineGpsPoint, 'sequenceNumber' | 'deviceRecordedAt' | 'clientEventId'>,
+  b: Pick<OfflineGpsPoint, 'sequenceNumber' | 'deviceRecordedAt' | 'clientEventId'>
+): number {
+  const seqA =
+    typeof a.sequenceNumber === 'number' && Number.isFinite(a.sequenceNumber)
+      ? a.sequenceNumber
+      : Number.MAX_SAFE_INTEGER;
+  const seqB =
+    typeof b.sequenceNumber === 'number' && Number.isFinite(b.sequenceNumber)
+      ? b.sequenceNumber
+      : Number.MAX_SAFE_INTEGER;
+
+  if (seqA !== seqB) return seqA - seqB;
+
+  const timeA = new Date(a.deviceRecordedAt).getTime();
+  const timeB = new Date(b.deviceRecordedAt).getTime();
+  const safeA = Number.isFinite(timeA) ? timeA : 0;
+  const safeB = Number.isFinite(timeB) ? timeB : 0;
+  if (safeA !== safeB) return safeA - safeB;
+
+  return a.clientEventId.localeCompare(b.clientEventId);
+}
+
+function getSeqLocalStorageKey(tripId: number): string {
+  return `miyah_trip_seq_${tripId}`;
+}
+
+function readLocalSeqBackup(tripId: number): number {
+  try {
+    if (typeof window === 'undefined' || !window.localStorage) return 0;
+    const raw = window.localStorage.getItem(getSeqLocalStorageKey(tripId));
+    const parsed = raw ? Number(raw) : 0;
+    return Number.isInteger(parsed) && parsed > 0 ? parsed : 0;
+  } catch {
+    return 0;
+  }
+}
+
+function writeLocalSeqBackup(tripId: number, seq: number): void {
+  try {
+    if (typeof window === 'undefined' || !window.localStorage) return;
+    window.localStorage.setItem(getSeqLocalStorageKey(tripId), String(seq));
+  } catch {
+    // ignore storage quota errors
+  }
+}
+
 function openDB(): Promise<IDBDatabase> {
   return new Promise((resolve, reject) => {
     const req = indexedDB.open(DB_NAME, DB_VERSION);
     req.onupgradeneeded = () => {
       const db = req.result;
+      const tx = req.transaction;
+
+      let gpsStore: IDBObjectStore;
       if (!db.objectStoreNames.contains('gps_queue')) {
-        const store = db.createObjectStore('gps_queue', { keyPath: 'clientEventId' });
-        store.createIndex('synced', 'synced', { unique: false });
-        store.createIndex('tripId', 'tripId', { unique: false });
+        gpsStore = db.createObjectStore('gps_queue', { keyPath: 'clientEventId' });
+        gpsStore.createIndex('synced', 'synced', { unique: false });
+        gpsStore.createIndex('tripId', 'tripId', { unique: false });
+        gpsStore.createIndex('tripId_sequence', ['tripId', 'sequenceNumber'], { unique: false });
+      } else if (tx) {
+        gpsStore = tx.objectStore('gps_queue');
+        if (!gpsStore.indexNames.contains('tripId_sequence')) {
+          gpsStore.createIndex('tripId_sequence', ['tripId', 'sequenceNumber'], { unique: false });
+        }
       }
+
       if (!db.objectStoreNames.contains('delivery_queue')) {
         const store = db.createObjectStore('delivery_queue', { keyPath: 'clientEventId' });
         store.createIndex('synced', 'synced', { unique: false });
@@ -92,18 +156,107 @@ function openDB(): Promise<IDBDatabase> {
       if (!db.objectStoreNames.contains('cached_trips')) {
         db.createObjectStore('cached_trips', { keyPath: 'key' });
       }
+      if (!db.objectStoreNames.contains('trip_sequences')) {
+        db.createObjectStore('trip_sequences', { keyPath: 'tripId' });
+      }
     };
     req.onsuccess = () => resolve(req.result);
     req.onerror = () => reject(req.error);
   });
 }
 
-export async function enqueueGpsPoint(point: OfflineGpsPoint): Promise<void> {
+function getRouteCacheKey(tripId: number): string {
+  return `trip_route_cache_${tripId}`;
+}
+
+/**
+ * Persists a GPS point to the local durable IndexedDB queue BEFORE any network attempt.
+ * Atomically assigns a monotonically increasing sequenceNumber per trip and updates the
+ * local active-trip route cache so the live map retains the full path even after confirmed
+ * points are deleted from gps_queue.
+ */
+export async function enqueueGpsPoint(input: EnqueueGpsPointInput): Promise<OfflineGpsPoint> {
   const db = await openDB();
+  const backupSeq = readLocalSeqBackup(input.tripId);
+
   return new Promise((resolve, reject) => {
-    const tx = db.transaction('gps_queue', 'readwrite');
-    tx.objectStore('gps_queue').put(point);
-    tx.oncomplete = () => resolve();
+    const tx = db.transaction(['trip_sequences', 'gps_queue', 'cached_trips'], 'readwrite');
+    const seqStore = tx.objectStore('trip_sequences');
+    const gpsStore = tx.objectStore('gps_queue');
+    const cacheStore = tx.objectStore('cached_trips');
+
+    let savedPoint: OfflineGpsPoint | null = null;
+    let finalSeq = 1;
+
+    const seqReq = seqStore.get(input.tripId);
+    seqReq.onsuccess = () => {
+      const existingSeqRow = seqReq.result as { tripId: number; lastSequence?: number } | undefined;
+      const currentLast = Math.max(
+        typeof existingSeqRow?.lastSequence === 'number' ? existingSeqRow.lastSequence : 0,
+        backupSeq
+      );
+
+      if (
+        typeof input.sequenceNumber === 'number' &&
+        Number.isInteger(input.sequenceNumber) &&
+        input.sequenceNumber > 0
+      ) {
+        finalSeq = input.sequenceNumber;
+      } else {
+        finalSeq = currentLast + 1;
+      }
+
+      const nextStoredLast = Math.max(currentLast, finalSeq);
+      seqStore.put({
+        tripId: input.tripId,
+        lastSequence: nextStoredLast,
+        updatedAt: new Date().toISOString(),
+      });
+
+      savedPoint = {
+        clientEventId: input.clientEventId,
+        tripId: input.tripId,
+        latitude: input.latitude,
+        longitude: input.longitude,
+        speedKmh: input.speedKmh ?? null,
+        accuracyMeters: input.accuracyMeters ?? null,
+        eventType: input.eventType,
+        stopDurationSeconds: input.stopDurationSeconds ?? null,
+        deviceRecordedAt: input.deviceRecordedAt,
+        sequenceNumber: finalSeq,
+        synced: input.synced ?? 0,
+      };
+
+      // Persist in the durable FIFO pending queue first
+      gpsStore.put(savedPoint);
+
+      // Keep a local route cache per trip so UI polyline & stop summary remain intact
+      // after confirmed synced points are deleted from gps_queue
+      const cacheKey = getRouteCacheKey(input.tripId);
+      const cacheReq = cacheStore.get(cacheKey);
+      cacheReq.onsuccess = () => {
+        const row = cacheReq.result as { key: string; points?: OfflineGpsPoint[] } | undefined;
+        const existingPts = Array.isArray(row?.points) ? row.points : [];
+        const byId = new Map<string, OfflineGpsPoint>();
+        for (const pt of existingPts) {
+          byId.set(pt.clientEventId, pt);
+        }
+        if (savedPoint) {
+          byId.set(savedPoint.clientEventId, savedPoint);
+        }
+        const merged = Array.from(byId.values()).sort(compareGpsPointsFifo);
+        cacheStore.put({
+          key: cacheKey,
+          points: merged,
+          updatedAt: new Date().toISOString(),
+        });
+      };
+    };
+
+    tx.oncomplete = () => {
+      writeLocalSeqBackup(input.tripId, Math.max(backupSeq, finalSeq));
+      resolve(savedPoint!);
+    };
     tx.onerror = () => reject(tx.error);
   });
 }
@@ -138,23 +291,44 @@ export async function enqueueDriverOrder(record: OfflineDriverOrder): Promise<vo
   });
 }
 
+/**
+ * Returns the full local route for a trip (combining confirmed route cache + pending gps_queue),
+ * strictly ordered by sequenceNumber ASC, deviceRecordedAt ASC.
+ */
 export async function getLocalTripGpsPoints(tripId: number): Promise<OfflineGpsPoint[]> {
   const db = await openDB();
   return new Promise((resolve, reject) => {
-    const tx = db.transaction('gps_queue', 'readonly');
+    const tx = db.transaction(['gps_queue', 'cached_trips'], 'readonly');
     const idx = tx.objectStore('gps_queue').index('tripId');
-    const req = idx.getAll(tripId);
-    req.onsuccess = () => {
-      const list = (req.result as OfflineGpsPoint[]).sort(
-        (a, b) =>
-          new Date(a.deviceRecordedAt).getTime() - new Date(b.deviceRecordedAt).getTime()
-      );
-      resolve(list);
+    const queueReq = idx.getAll(tripId);
+    const cacheReq = tx.objectStore('cached_trips').get(getRouteCacheKey(tripId));
+
+    let queuePts: OfflineGpsPoint[] = [];
+    let cachedPts: OfflineGpsPoint[] = [];
+
+    queueReq.onsuccess = () => {
+      queuePts = (queueReq.result as OfflineGpsPoint[]) || [];
     };
-    req.onerror = () => reject(req.error);
+    cacheReq.onsuccess = () => {
+      const row = cacheReq.result as { points?: OfflineGpsPoint[] } | undefined;
+      cachedPts = Array.isArray(row?.points) ? row.points : [];
+    };
+
+    tx.oncomplete = () => {
+      const byId = new Map<string, OfflineGpsPoint>();
+      for (const p of cachedPts) byId.set(p.clientEventId, p);
+      for (const p of queuePts) byId.set(p.clientEventId, p);
+      const merged = Array.from(byId.values()).sort(compareGpsPointsFifo);
+      resolve(merged);
+    };
+    tx.onerror = () => reject(tx.error);
   });
 }
 
+/**
+ * Returns all pending (unsynced) offline items.
+ * GPS points are strictly ordered by sequenceNumber ASC, then deviceRecordedAt ASC (FIFO).
+ */
 export async function getPendingOfflineData(): Promise<{
   gpsLogs: OfflineGpsPoint[];
   deliveries: OfflineDeliveryRecord[];
@@ -180,33 +354,41 @@ export async function getPendingOfflineData(): Promise<{
     readPending<OfflineDriverOrder>('order_queue'),
   ]);
 
-  gpsLogs.sort(
+  gpsLogs.sort(compareGpsPointsFifo);
+  deliveries.sort(
+    (a, b) => new Date(a.deviceRecordedAt).getTime() - new Date(b.deviceRecordedAt).getTime()
+  );
+  customers.sort(
+    (a, b) => new Date(a.deviceRecordedAt).getTime() - new Date(b.deviceRecordedAt).getTime()
+  );
+  orders.sort(
     (a, b) => new Date(a.deviceRecordedAt).getTime() - new Date(b.deviceRecordedAt).getTime()
   );
 
   return { gpsLogs, deliveries, customers, orders };
 }
 
-export async function markSyncedItems(
+/**
+ * Deletes ONLY the exact clientEventIds confirmed by the server from the local pending queues.
+ * Never removes unconfirmed items.
+ */
+export async function deleteConfirmedSyncedItems(
   syncedGpsIds: string[],
-  syncedDeliveryIds: string[],
+  syncedDeliveryIds: string[] = [],
   syncedCustomerIds: string[] = [],
   syncedOrderIds: string[] = []
 ): Promise<void> {
   const db = await openDB();
 
-  const markStore = async (storeName: string, ids: string[]) => {
+  const deleteFromStore = async (storeName: string, ids: string[]) => {
     if (ids.length === 0 || !db.objectStoreNames.contains(storeName)) return;
     await new Promise<void>((resolve, reject) => {
       const tx = db.transaction(storeName, 'readwrite');
       const store = tx.objectStore(storeName);
       for (const id of ids) {
-        const getReq = store.get(id);
-        getReq.onsuccess = () => {
-          if (getReq.result) {
-            store.put({ ...getReq.result, synced: 1 });
-          }
-        };
+        if (id) {
+          store.delete(id);
+        }
       }
       tx.oncomplete = () => resolve();
       tx.onerror = () => reject(tx.error);
@@ -214,11 +396,38 @@ export async function markSyncedItems(
   };
 
   await Promise.all([
-    markStore('gps_queue', syncedGpsIds),
-    markStore('delivery_queue', syncedDeliveryIds),
-    markStore('customer_queue', syncedCustomerIds),
-    markStore('order_queue', syncedOrderIds),
+    deleteFromStore('gps_queue', syncedGpsIds),
+    deleteFromStore('delivery_queue', syncedDeliveryIds),
+    deleteFromStore('customer_queue', syncedCustomerIds),
+    deleteFromStore('order_queue', syncedOrderIds),
   ]);
+}
+
+/**
+ * Backward-compatible alias that deletes confirmed synced items from the pending queues.
+ */
+export async function markSyncedItems(
+  syncedGpsIds: string[],
+  syncedDeliveryIds: string[],
+  syncedCustomerIds: string[] = [],
+  syncedOrderIds: string[] = []
+): Promise<void> {
+  await deleteConfirmedSyncedItems(
+    syncedGpsIds,
+    syncedDeliveryIds,
+    syncedCustomerIds,
+    syncedOrderIds
+  );
+}
+
+export async function clearTripRouteCache(tripId: number): Promise<void> {
+  const db = await openDB();
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction('cached_trips', 'readwrite');
+    tx.objectStore('cached_trips').delete(getRouteCacheKey(tripId));
+    tx.oncomplete = () => resolve();
+    tx.onerror = () => reject(tx.error);
+  });
 }
 
 export async function cacheDriverTrips(trips: unknown[]): Promise<void> {
@@ -381,4 +590,3 @@ export async function clearCachedDriverProfile(): Promise<void> {
     tx.onerror = () => reject(tx.error);
   });
 }
-
